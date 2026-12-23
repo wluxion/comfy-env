@@ -6,6 +6,7 @@ imports isolation code -- it builds proxy classes from the serialized metadata.
 """
 
 import collections
+import dataclasses
 import functools
 import hashlib
 import os
@@ -29,7 +30,7 @@ from ..debug import (META as _DBG_META, INPUTS_OUTPUTS as _DBG_IO,
 from .subenv import build_isolation_env  # leaf; was a function-body cycle-dodge from .wrap
 
 _DEBUG = _DBG_META  # backward compat -- all metadata debug logging uses META category
-_CACHE_VERSION = "21"  # Bump when _METADATA_SCRIPT or cache format changes
+_CACHE_VERSION = "22"  # Bump when _METADATA_SCRIPT or cache format changes
 
 #: Wall-clock cap on one pack's metadata scan (import + INPUT_TYPES for every
 #: node), seconds. Without it a pack that hangs at import held ComfyUI's
@@ -376,6 +377,28 @@ def _sweep_class_attrs(cls):
         out[attr] = list(v) if isinstance(v, tuple) else v
     return out
 
+# A V3 node's finalized schema, as the open set of its plain-data fields: the
+# field list comes from the Schema dataclass, so a field ComfyUI adds later is
+# captured with no change here. Enums are not plain data: Hidden is a
+# (str, Enum), which _json_shaped accepts, and json would write it as a
+# string the host's finalize() then appends the real members beside.
+def _schema_plain(v):
+    import enum as _enum
+    if isinstance(v, _enum.Enum):
+        return False
+    if isinstance(v, (list, tuple)) and any(isinstance(x, _enum.Enum) for x in v):
+        return False
+    return _json_shaped(v)
+
+def _schema_fields(schema):
+    import dataclasses as _dc
+    out = {}
+    for f in _dc.fields(schema):
+        v = getattr(schema, f.name)
+        if _schema_plain(v):
+            out[f.name] = list(v) if isinstance(v, tuple) else v
+    return out
+
 nodes = {}
 for name, cls in _class_map.items():
     # The last of these lines in the captured stderr names the node that
@@ -472,14 +495,15 @@ for name, cls in _class_map.items():
 
     # V3 detection + native metadata capture. The real class lives here in the
     # isolation env, so its schema-backed classproperties/GET_NODE_INFO_V1 resolve
-    # correctly; we capture the plain-dict results (Schema objects are not serializable).
+    # correctly; we capture the plain-dict results (Schema objects are not
+    # serializable) and the finalized schema's plain-data fields, from which
+    # the host's stand-in rebuilds a real io.Schema.
     is_v3 = _V3Base is not None and isinstance(cls, type) and issubclass(cls, _V3Base)
     meta["is_v3"] = is_v3
     if is_v3:
         try:
             meta["node_info_v1"] = cls.GET_NODE_INFO_V1()
-            meta["not_idempotent"] = bool(getattr(cls, "NOT_IDEMPOTENT", False))
-            meta["accept_all_inputs"] = bool(getattr(cls, "ACCEPT_ALL_INPUTS", False))
+            meta["schema_fields"] = _schema_fields(cls.FINALIZE_SCHEMA())
         except Exception as e:
             # A V3 node whose schema cannot be captured is a broken node,
             # natively too (/object_info calls the same method). It stays
@@ -1641,9 +1665,21 @@ def _build_v3_proxy_class(
       EXECUTE_NORMALIZED classproperty, so no SCHEMA object is needed even when
       the worker returns an expand graph -- the output stage handles NodeOutput
       and plain dicts class-agnostically.
-    - `define_schema` must EXIST as a distinct classmethod (VALIDATE_CLASS checks
-      for a real override) but is never called, because every schema-derived
-      classproperty is shadowed with plain attrs below.
+    - `define_schema` returns a real `io.Schema` built from `schema_fields`,
+      the plain-data fields of the real class's finalized schema that the scan
+      captured. ComfyUI's own `GET_SCHEMA` runs on it unchanged (VALIDATE_CLASS,
+      finalize, validate, `cls.SCHEMA`), so every JSON-shaped field it asks
+      about -- `loop_boundary` at validate_prompt, and any field added later --
+      answers as the real node's does.
+    - Limit: object-valued fields keep their defaults. `inputs`, `outputs` and
+      `price_badge` hold objects, and `hidden` holds `Hidden` enum members, so
+      the scan does not capture them; finalize() re-adds the hidden members an
+      output or API node implies. A ComfyUI read of `schema.inputs` off a
+      stand-in gets an empty list. At v0.49.0 none does: hidden inputs come
+      from INPUT_TYPES(), and the output shadows below stand in for `outputs`.
+    - The schema-backed scalar classproperties are shadowed with plain values
+      read from `schema_fields`; RETURN_TYPES and its siblings keep the scan's
+      values; INPUT_TYPES and GET_NODE_INFO_V1 stay for the live combo refresh.
     - `@final` decorators in comfy_api are typing-only; shadowing is legal at
       runtime.
     """
@@ -1655,6 +1691,7 @@ def _build_v3_proxy_class(
     input_types = {k: dict(v) if isinstance(v, dict) else v
                    for k, v in meta.get("input_types", {"required": {}}).items()}
     node_info = meta["node_info_v1"]
+    schema_fields = meta["schema_fields"]
 
     return_types = tuple(meta.get("return_types", ()) or ())
     output_is_list = meta.get("output_is_list")
@@ -1703,12 +1740,16 @@ def _build_v3_proxy_class(
 
     _ENV_CLASSES.setdefault(str(env_dir), set()).add((module_name, class_name))
 
+    # The real node's schema, rebuilt from the plain-data fields the scan
+    # captured; ComfyUI's own GET_SCHEMA validates and finalizes it. io.Schema
+    # is looked up per call, so a stand-in still builds under a comfy_api that
+    # has none. Lists are copied because finalize() appends to them.
     @classmethod
-    def _define_schema_stub(cls):
-        raise NotImplementedError(
-            f"comfy-env V3 proxy for {node_name}: define_schema is a stub -- the real "
-            f"schema lives in the isolation env. If this is reached, a code path is "
-            f"bypassing the proxy's shadowed classmethods.")
+    def _define_schema(cls, _fields=schema_fields):
+        schema_cls = _comfy_io.Schema
+        declared = {f.name for f in dataclasses.fields(schema_cls)}
+        return schema_cls(**{k: list(v) if isinstance(v, list) else v
+                             for k, v in _fields.items() if k in declared})
 
     def _make_v3_proxy(fn, mod, cn, ed, pr, sp, ev, hct, nn, validate=False):
         def proxy(cls, **kwargs):
@@ -1739,7 +1780,7 @@ def _build_v3_proxy_class(
     attrs = {
         "INPUT_TYPES": _input_types,
         "GET_NODE_INFO_V1": _get_node_info_v1,
-        "define_schema": _define_schema_stub,
+        "define_schema": _define_schema,
         "execute": classmethod(_make_v3_proxy(
             func_name, module_name, class_name,
             env_dir, package_root, sys_path, env_vars,
@@ -1747,25 +1788,28 @@ def _build_v3_proxy_class(
             validate=meta.get("validate_args") is not None,
         )),
         "FUNCTION": "execute",
+        # The output shadows keep their scan values: the rebuilt schema has no
+        # outputs (Output objects are not plain data), so the base
+        # classproperties would read GET_SCHEMA's empty _RETURN_TYPES.
         "RETURN_TYPES": return_types,
         "RETURN_NAMES": tuple(meta.get("return_names", ()) or ()),
         "OUTPUT_IS_LIST": tuple(output_is_list),
-        "INPUT_IS_LIST": bool(meta.get("input_is_list") or False),
-        "OUTPUT_NODE": bool(meta.get("output_node", False)),
-        "NOT_IDEMPOTENT": bool(meta.get("not_idempotent", False)),
-        "ACCEPT_ALL_INPUTS": bool(meta.get("accept_all_inputs", False)),
-        "CATEGORY": meta.get("category", ""),
-        # Every schema-backed lazy classproperty on the io.ComfyNode base must be
-        # shadowed with a plain value: any that isn't falls through to the base
-        # descriptor, which calls GET_SCHEMA() -> our define_schema stub -> raise.
-        "DESCRIPTION": node_info.get("description") or "",
-        "EXPERIMENTAL": bool(node_info.get("experimental", False)),
-        "DEPRECATED": bool(node_info.get("deprecated", False)),
-        "DEV_ONLY": bool(node_info.get("dev_only", False)),
-        "API_NODE": node_info.get("api_node"),
-        "HAS_INTERMEDIATE_OUTPUT": bool(node_info.get("has_intermediate_output", False)),
         "OUTPUT_TOOLTIPS": tuple(node_info["output_tooltips"])
             if node_info.get("output_tooltips") else None,
+        # The scalar shadows read the captured schema fields, their one source,
+        # as plain values, so a stand-in built under a comfy_api with no
+        # Schema still answers them.
+        "INPUT_IS_LIST": bool(schema_fields.get("is_input_list", False)),
+        "OUTPUT_NODE": bool(schema_fields.get("is_output_node", False)),
+        "NOT_IDEMPOTENT": bool(schema_fields.get("not_idempotent", False)),
+        "ACCEPT_ALL_INPUTS": bool(schema_fields.get("accept_all_inputs", False)),
+        "CATEGORY": schema_fields.get("category", ""),
+        "DESCRIPTION": schema_fields.get("description") or "",
+        "EXPERIMENTAL": bool(schema_fields.get("is_experimental", False)),
+        "DEPRECATED": bool(schema_fields.get("is_deprecated", False)),
+        "DEV_ONLY": bool(schema_fields.get("is_dev_only", False)),
+        "API_NODE": bool(schema_fields.get("is_api_node", False)),
+        "HAS_INTERMEDIATE_OUTPUT": bool(schema_fields.get("has_intermediate_output", False)),
         "_comfy_env_isolated": True,
         "_comfy_env_module": module_name,
         "_comfy_env_class": class_name,
@@ -1930,10 +1974,12 @@ def build_proxy_class(
         # (no DynamicCombo expansion, V1 hidden inputs, V1 wiring), which
         # nobody looking at the graph could tell. Natively a V3 pack that
         # cannot load shows as failed with a traceback; so does this.
-        if meta.get("node_info_v1") is None:
+        missing = next((k for k in ("node_info_v1", "schema_fields")
+                        if meta.get(k) is None), None)
+        if missing:
             raise RuntimeError(
                 f"{node_name}: V3 node whose schema the metadata scan could "
-                f"not capture ({meta.get('v3_capture_error', 'no node_info_v1')})")
+                f"not capture ({meta.get('v3_capture_error', f'no {missing}')})")
         return _build_v3_proxy_class(
             node_name, meta, env_dir, package_root, sys_path,
             env_vars, health_check_timeout)

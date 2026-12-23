@@ -69,9 +69,12 @@ def test_borrow_premise_holds():
     base module loads comfy_api.internal and (b) the function keeps its
     three-argument shape. Trip here before the worker degrades to a WARN."""
     saved = list(sys.path)
+    # Restored after: a later test whose `execution` holds the first
+    # comfy_api's classes would otherwise see stand-ins built on the second.
+    saved_mods = {m: mod for m, mod in sys.modules.items() if m.startswith("comfy_api")}
     sys.path.insert(0, COMFYUI_DIR)
     try:
-        for m in [m for m in sys.modules if m.startswith("comfy_api")]:
+        for m in saved_mods:
             del sys.modules[m]
         from comfy_api.latest import io  # noqa: F401  -- what any V3 pack does
         internal = sys.modules.get("comfy_api.internal")
@@ -80,3 +83,6 @@ def test_borrow_premise_holds():
         assert fn.__code__.co_varnames[:3] == ("type_obj", "func", "class_clone")
     finally:
         sys.path[:] = saved
+        for m in [m for m in sys.modules if m.startswith("comfy_api")]:
+            del sys.modules[m]
+        sys.modules.update(saved_mods)

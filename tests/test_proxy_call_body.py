@@ -105,6 +105,10 @@ def _meta(is_v3):
             "name": "MyNode", "display_name": "My Node",
             "description": "", "output_node": False,
         }
+        m["schema_fields"] = {
+            "node_id": "MyNode", "display_name": "My Node", "category": "test",
+            "description": "", "is_output_node": False,
+        }
     return m
 
 
