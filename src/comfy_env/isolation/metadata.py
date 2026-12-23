@@ -14,6 +14,7 @@ import shutil
 import sys
 import tempfile
 import time
+import types
 import uuid
 
 from .. import state_sync
@@ -480,6 +481,8 @@ for name, cls in _class_map.items():
             meta["node_info_v1"] = cls.GET_NODE_INFO_V1()
             meta["not_idempotent"] = bool(getattr(cls, "NOT_IDEMPOTENT", False))
             meta["accept_all_inputs"] = bool(getattr(cls, "ACCEPT_ALL_INPUTS", False))
+            _finalize = getattr(cls, "FINALIZE_SCHEMA", None)
+            meta["loop_boundary"] = getattr(_finalize(), "loop_boundary", None) if _finalize else None
         except Exception as e:
             # A V3 node whose schema cannot be captured is a broken node,
             # natively too (/object_info calls the same method). It stays
@@ -1703,6 +1706,12 @@ def _build_v3_proxy_class(
 
     _ENV_CLASSES.setdefault(str(env_dir), set()).add((module_name, class_name))
 
+    # ComfyUI's validate_prompt reads GET_SCHEMA().loop_boundary off every V3
+    # class, so the proxy answers that one field from the scan.
+    @classmethod
+    def _get_schema(cls, _boundary=meta.get("loop_boundary")):
+        return types.SimpleNamespace(loop_boundary=_boundary)
+
     @classmethod
     def _define_schema_stub(cls):
         raise NotImplementedError(
@@ -1739,6 +1748,7 @@ def _build_v3_proxy_class(
     attrs = {
         "INPUT_TYPES": _input_types,
         "GET_NODE_INFO_V1": _get_node_info_v1,
+        "GET_SCHEMA": _get_schema,
         "define_schema": _define_schema_stub,
         "execute": classmethod(_make_v3_proxy(
             func_name, module_name, class_name,
